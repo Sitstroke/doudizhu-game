@@ -1,4 +1,11 @@
-"""电脑出牌逻辑：按牌型生成候选着法，不穷举所有子集。"""
+"""电脑出牌逻辑。
+
+三条原则：
+1. 手牌拆分看“最少手数”：领出时选让剩余手牌最容易走完的牌型，而不是固定从最小单张开始；
+2. 记牌：用公开信息（自己手牌 + 已打出的牌）推算对手可能还有哪些牌，判断自己的大牌是否安全；
+3. 配合：农民不压队友的牌（除非自己能直接走完）、队友只剩一张时送最小单张；
+   对手只剩一张时避免出会被压过的单张，对手只剩两张时避免出会被压过的对子。
+"""
 from __future__ import annotations
 
 import random
@@ -9,6 +16,14 @@ from .cards import Card, card_sort_key, sort_cards
 from .rules import CardType, Combo, can_beat, identify
 
 SUIT_RANK_LIMIT = 14  # A 以下（含 A）才能进顺子/连对/飞机
+
+# 一副牌各点数的张数
+FULL_COUNTS: Dict[int, int] = {value: 4 for value in range(3, 16)}
+FULL_COUNTS[16] = 1
+FULL_COUNTS[17] = 1
+
+# 控制牌的估值（用于领出时尽量保留 2/王/A）
+CONTROL_WEIGHTS = {17: 2.0, 16: 2.0, 15: 1.2, 14: 0.4}
 
 
 def _group(hand: Sequence[Card]) -> Dict[int, List[Card]]:
@@ -33,6 +48,14 @@ def _consecutive_runs(values: Sequence[int]) -> List[List[int]]:
     return runs
 
 
+def _remove_cards(hand: Sequence[Card], move: Sequence[Card]) -> List[Card]:
+    remaining = list(hand)
+    for card in move:
+        remaining.remove(card)
+    return remaining
+
+
+# ---------------------------------------------------------------------- 候选着法
 def generate_moves(hand: Sequence[Card]) -> List[List[Card]]:
     """生成当前手牌所有可出的牌型（去重）。"""
     hand = sort_cards(hand)
@@ -156,7 +179,6 @@ def _break_penalty(hand: Sequence[Card], move: Sequence[Card]) -> int:
         if total == 4 and used < 4:
             penalty += 1
         elif total == 3 and used < 3 and used > 0 and value not in (16, 17):
-            # 拆三张（如用它当单张翅膀）轻微扣分
             penalty += 0.5
     if 16 in hand_counts and 17 in hand_counts:
         if (move_counts.get(16, 0) > 0) != (move_counts.get(17, 0) > 0):
@@ -164,8 +186,127 @@ def _break_penalty(hand: Sequence[Card], move: Sequence[Card]) -> int:
     return int(penalty * 2)
 
 
+# ---------------------------------------------------------------------- 手牌评估
+def estimate_turns(hand: Sequence[Card]) -> int:
+    """估算打完这手牌大约需要几手（越小越好）。
+
+    先抠出王炸、炸弹、飞机、连对、顺子这些能一次甩掉多张的结构，
+    再数剩下的三张/对子/单张，并让三张和飞机带走翅膀（少出一手）。
+    """
+    counts = Counter(card.value for card in hand)
+    turns = 0
+
+    if counts.get(16, 0) and counts.get(17, 0):
+        counts[16] -= 1
+        counts[17] -= 1
+        turns += 1
+
+    for value in range(3, 16):
+        if counts.get(value, 0) >= 4:
+            counts[value] -= 4
+            turns += 1
+
+    wing_slots = 0
+
+    triple_values = [v for v in range(3, 15) if counts.get(v, 0) >= 3]
+    for run in _consecutive_runs(triple_values):
+        if len(run) >= 2:
+            for value in run:
+                counts[value] -= 3
+            turns += 1
+            wing_slots += len(run)
+
+    pair_values = [v for v in range(3, 15) if counts.get(v, 0) >= 2]
+    for run in _consecutive_runs(pair_values):
+        if len(run) >= 3:
+            for value in run:
+                counts[value] -= 2
+            turns += 1
+
+    straight_values = [v for v in range(3, 15) if counts.get(v, 0) >= 1]
+    for run in _consecutive_runs(straight_values):
+        if len(run) >= 5:
+            for value in run:
+                counts[value] -= 1
+            turns += 1
+
+    singles = 0
+    pairs = 0
+    for value, count in counts.items():
+        if count <= 0:
+            continue
+        if count >= 3:
+            turns += 1
+            wing_slots += 1
+            count -= 3
+        if count == 2:
+            pairs += 1
+        elif count == 1:
+            singles += 1
+
+    turns += singles + pairs
+    turns -= min(wing_slots, singles + pairs)
+    return max(turns, 0)
+
+
+def _control_score(hand: Sequence[Card]) -> float:
+    """手里控制牌（2、王、A、炸弹）的分值，越高越能掌控局面。"""
+    counts = Counter(card.value for card in hand)
+    score = 0.0
+    for value, count in counts.items():
+        score += CONTROL_WEIGHTS.get(value, 0.0) * count
+    score += 1.5 * sum(1 for v in range(3, 16) if counts.get(v, 0) >= 4)
+    if counts.get(16, 0) and counts.get(17, 0):
+        score += 1.0
+    return score
+
+
+class PublicInfo:
+    """只根据公开信息（自己手牌 + 已出的牌 + 各家剩余张数）做记牌。"""
+
+    def __init__(self, game, seat: int):
+        self.seat = seat
+        players = game.players
+        me = players[seat]
+        self.my_role = me.role
+        self.played = list(getattr(game, "played_cards", []))
+        known = Counter(card.value for card in me.hand)
+        known.update(card.value for card in self.played)
+        self.unseen = {
+            value: max(0, total - known.get(value, 0)) for value, total in FULL_COUNTS.items()
+        }
+
+        others = [player for player in players if player.seat != seat]
+        if self.my_role is None:
+            self.teammates = []
+            self.opponents = others
+        else:
+            self.teammates = [player for player in others if player.role == self.my_role]
+            self.opponents = [player for player in others if player.role != self.my_role]
+
+    def is_teammate(self, seat: int) -> bool:
+        return any(player.seat == seat for player in self.teammates)
+
+    def _has_possible_bomb(self) -> bool:
+        if self.unseen.get(16, 0) > 0 and self.unseen.get(17, 0) > 0:
+            return True
+        return any(self.unseen.get(value, 0) >= 4 for value in range(3, 16))
+
+    def single_unbeatable(self, value: int) -> bool:
+        """这张单张是否确定没人能压（没有更大的牌、也没有可能的炸弹/王炸）。"""
+        if any(self.unseen.get(higher, 0) > 0 for higher in range(value + 1, 18)):
+            return False
+        return not self._has_possible_bomb()
+
+    def pair_unbeatable(self, value: int) -> bool:
+        if any(self.unseen.get(higher, 0) >= 2 for higher in range(value + 1, 16)):
+            return False
+        return not self._has_possible_bomb()
+
+
+# ---------------------------------------------------------------------- 纯手牌选择
 def find_lead(hand: Sequence[Card]) -> List[Card]:
-    """自由出牌时选一手牌：优先一次出完；否则尽量不拆牌、出得多的低点数牌。"""
+    """不带对局信息的领出：优先一次出完，否则选让剩余手牌手数最少的牌型。"""
     hand = sort_cards(hand)
     if not hand:
         return []
@@ -175,12 +316,20 @@ def find_lead(hand: Sequence[Card]) -> List[Card]:
     if not moves:
         return [hand[0]]
 
-    normal = [m for m in moves if identify(m).type not in (CardType.BOMB, CardType.ROCKET)]
-    pool = normal or moves
-    return min(
-        pool,
-        key=lambda m: (_break_penalty(hand, m), -len(m), identify(m).key),
-    )
+    def score(move: Sequence[Card]):
+        combo = identify(move)
+        remaining = _remove_cards(hand, move)
+        bonus = 25.0 if combo.type in (CardType.BOMB, CardType.ROCKET) else 0.0
+        return (
+            estimate_turns(remaining) * 10.0
+            - _control_score(remaining) * 1.5
+            + _break_penalty(hand, move)
+            + bonus,
+            -len(move),
+            combo.key,
+        )
+
+    return min(moves, key=score)
 
 
 def find_beating(hand: Sequence[Card], previous: Optional[Combo]) -> List[Card]:
@@ -216,12 +365,95 @@ def find_beating(hand: Sequence[Card], previous: Optional[Combo]) -> List[Card]:
     return rockets[0] if rockets else []
 
 
+# ---------------------------------------------------------------------- 带对局策略的选牌
+def choose_lead(game, seat: int) -> List[Card]:
+    """领出：结合手数、控制牌、记牌与队友/对手剩余张数选牌。"""
+    hand = sort_cards(game.players[seat].hand)
+    if not hand:
+        return []
+    if identify(hand) is not None:
+        return list(hand)
+
+    moves = generate_moves(hand)
+    if not moves:
+        return [hand[0]]
+
+    info = PublicInfo(game, seat)
+    threat_one = any(len(player.hand) == 1 for player in info.opponents)
+    threat_two = any(len(player.hand) == 2 for player in info.opponents)
+    teammate_one = any(len(player.hand) == 1 for player in info.teammates)
+
+    # 队友只剩一张、对手没有一手走完的威胁：送最小的单张让队友走
+    if teammate_one and not threat_one:
+        singles = [move for move in moves if identify(move).type is CardType.SINGLE]
+        if singles:
+            return min(singles, key=lambda move: identify(move).key)
+
+    def score(move: Sequence[Card]):
+        combo = identify(move)
+        remaining = _remove_cards(hand, move)
+        value = estimate_turns(remaining) * 10.0 - _control_score(remaining) * 1.5
+        value += _break_penalty(hand, move)
+
+        if combo.type in (CardType.BOMB, CardType.ROCKET):
+            value += 25.0  # 不轻易先手扔炸弹
+
+        if threat_one and combo.type is CardType.SINGLE and not info.single_unbeatable(combo.key):
+            # 对手只剩一张：别出会被压过的单张，迫不得已时优先出大的
+            value += 30.0 - min(combo.key, 15) * 0.4
+        if threat_two and combo.type is CardType.PAIR and not info.pair_unbeatable(combo.key):
+            # 对手只剩两张：别送能被压过的对子
+            value += 8.0
+
+        return (value, -len(move), combo.key)
+
+    return min(moves, key=score)
+
+
 def choose_play(game, seat: int) -> List[Card]:
     """根据 game 当前状态为 seat 选牌；空列表表示不出。"""
     hand = game.players[seat].hand
+    if not hand:
+        return []
+
     if not game.last_play or game.last_play_player == seat:
-        return find_lead(hand)
-    return find_beating(hand, game.last_combo)
+        return choose_lead(game, seat)
+
+    previous = game.last_combo
+    if previous is None:
+        return choose_lead(game, seat)
+
+    info = PublicInfo(game, seat)
+    last_seat = game.last_play_player
+    last_player = game.players[last_seat]
+
+    # 队友刚出的牌：能一次走完就压，否则不抢队友的牌
+    if info.is_teammate(last_seat):
+        whole = identify(hand)
+        if whole is not None and can_beat(previous, whole):
+            return list(hand)
+        return []
+
+    move = find_beating(hand, previous)
+    if not move:
+        return []
+
+    combo = identify(move)
+    if combo is None:
+        return []
+
+    # 炸弹/王炸只在关键时候用：
+    # - 压的是对手的炸弹/王炸（此时本来也只有炸弹/王炸能压）
+    # - 对手快走完（<=2 张）、自己出完能赢、或对手 <=4 张且自己也快走完
+    if combo.type in (CardType.BOMB, CardType.ROCKET):
+        if previous.type not in (CardType.BOMB, CardType.ROCKET):
+            opponent_left = len(last_player.hand)
+            my_left = len(hand) - len(move)
+            urgent = opponent_left <= 2 or my_left == 0 or (opponent_left <= 4 and my_left <= 8)
+            if not urgent:
+                return []
+
+    return move
 
 
 def should_bid(hand: Sequence[Card], rng: Optional[random.Random] = None) -> bool:
@@ -238,7 +470,12 @@ def should_bid(hand: Sequence[Card], rng: Optional[random.Random] = None) -> boo
 
 
 def hint(hand: Sequence[Card], previous: Optional[Combo]) -> List[Card]:
-    """玩家点“提示”时复用同一套搜索：返回建议出的牌，压不过返回空列表。"""
+    """纯手牌提示（不看对局信息）：返回建议出的牌，压不过返回空列表。"""
     if previous is None:
         return find_lead(hand)
     return find_beating(hand, previous)
+
+
+def hint_for_game(game, seat: int) -> List[Card]:
+    """玩家点“提示”时用：与电脑走同一套带记牌/配合的策略。"""
+    return choose_play(game, seat)

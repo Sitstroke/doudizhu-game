@@ -68,6 +68,7 @@ class Game:
         self.last_play: List[Card] = []
         self.last_combo: Optional[Combo] = None
         self.last_play_player: Optional[int] = None
+        self.played_cards: List[Card] = []  # 本局已经打出的所有牌（公开信息，供记牌用）
         self.pass_count: int = 0
         self.multiplier: int = 1
         self.base_score: int = 1
@@ -206,6 +207,7 @@ class Game:
 
         for card in cards:
             player.hand.remove(card)
+        self.played_cards.extend(cards)
         self.last_play = cards
         self.last_combo = combo
         self.last_play_player = seat
@@ -255,6 +257,7 @@ class Game:
             "last_play": cards_to_data(self.last_play),
             "last_combo": combo_to_data(self.last_combo),
             "last_play_player": self.last_play_player,
+            "played": cards_to_data(self.played_cards),
             "winner": self.winner,
             "winner_seat": self.winner_seat,
             "redeals": self.redeals,
@@ -303,6 +306,7 @@ class Game:
         game.last_play = cards_from_data(data.get("last_play", []))
         game.last_combo = combo_from_data(data.get("last_combo"))
         game.last_play_player = data.get("last_play_player")
+        game.played_cards = cards_from_data(data.get("played", []))
         game.winner = data.get("winner")
         game.winner_seat = data.get("winner_seat")
         game.redeals = int(data.get("redeals", 0))

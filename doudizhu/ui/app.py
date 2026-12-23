@@ -462,11 +462,7 @@ class GameApp:
         seat = self.seat
         if game.phase is not Phase.PLAYING or game.current_player_index != seat:
             return
-        hand = game.players[seat].hand
-        if not game.last_play or game.last_play_player == seat:
-            cards = ai.find_lead(hand)
-        else:
-            cards = ai.find_beating(hand, game.last_combo)
+        cards = ai.choose_play(game, seat)
         if cards:
             self.selected = list(cards)
         else:
