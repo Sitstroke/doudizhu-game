@@ -92,15 +92,13 @@ Windows 也可以直接双击 `run_game.bat`。
 - 看到两个电脑的手牌和底牌（叫地主阶段就显示底牌）；
 - 结算后点 **选择下一局的牌**，为下一局指定自己最多 17 张手牌（不够的随机补齐）。
 
-账号密码从环境变量读取，**默认不启用**：
+默认账号：**用户名 `admin`，密码 `421111`**。也可以用环境变量覆盖（把密码设为空字符串可禁用管理员模式）：
 
 ```bash
 set DOUDIZHU_ADMIN_USER=admin
-set DOUDIZHU_ADMIN_PASSWORD=your-password
+set DOUDIZHU_ADMIN_PASSWORD=421111
 python main.py
 ```
-
-密码为空时点登录会提示未配置账号。
 
 ## 测试
 
