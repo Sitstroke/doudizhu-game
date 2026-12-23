@@ -1,4 +1,4 @@
-"""应用主循环：界面状态机、离线对局 AI 调度与网络事件处理。"""
+"""应用主循环：界面状态机、离线对局 AI 调度、网络事件与动效。"""
 from __future__ import annotations
 
 import queue
@@ -13,7 +13,7 @@ from ..cards import Card, card_to_data
 from ..game import Game, Phase, Player
 from ..net.client import GameClient
 from ..net.server import GameServer
-from . import admin_view, menus, theme
+from . import admin_view, anim, assets, menus, theme
 from .game_view import GameView
 from .widgets import TextInput, draw_button, draw_input as draw_input_widget
 
@@ -35,11 +35,30 @@ def local_ip() -> str:
         return "127.0.0.1"
 
 
+def make_window_icon() -> pygame.Surface:
+    surf = pygame.Surface((32, 32), pygame.SRCALPHA)
+    pygame.draw.rect(surf, (17, 60, 66), (0, 0, 32, 32), border_radius=8)
+    pygame.draw.rect(surf, (206, 170, 96), (0, 0, 32, 32), 2, border_radius=8)
+    try:
+        path = assets.title_font_path()
+        font = pygame.font.Font(path, 22) if path else pygame.font.Font(None, 24)
+        glyph = font.render("斗", True, (231, 199, 128))
+        surf.blit(glyph, glyph.get_rect(center=(16, 16)))
+    except Exception:
+        pass
+    return surf
+
+
 class GameApp:
     def __init__(self) -> None:
         pygame.init()
-        self.screen = pygame.display.set_mode((theme.W, theme.H))
+        self.window = pygame.display.set_mode((theme.W, theme.H), pygame.RESIZABLE)
         pygame.display.set_caption("斗地主")
+        try:
+            pygame.display.set_icon(make_window_icon())
+        except Exception:
+            pass
+        self.screen = pygame.Surface((theme.W, theme.H))
         self.clock = pygame.time.Clock()
         self.fonts = theme.Fonts()
         self.running = True
@@ -87,13 +106,69 @@ class GameApp:
         self.show_card_pick = False
         self.admin_picked: List[Card] = []
 
+        # 动效 / 画面缩放
+        self.timeline = anim.Timeline()
+        self.particles = anim.ParticleSystem()
         self.game_view = GameView(self)
+        self.mouse_logical: Optional[Tuple[int, int]] = (0, 0)
+        self._view_scale = 1.0
+        self._view_off_x = 0
+        self._view_off_y = 0
+        self._ripples: List[Tuple[float, Tuple[int, int]]] = []
+        self._cursor_hand = False
+        self._prev_visual = None
+        self._prev_screen: Optional[str] = None
+        self._last_room_code: Optional[str] = None
+
+    # ------------------------------------------------------------------ 坐标映射
+    def to_logical(self, pos) -> Optional[Tuple[int, int]]:
+        if pos is None or self._view_scale <= 0:
+            return None
+        x = (pos[0] - self._view_off_x) / self._view_scale
+        y = (pos[1] - self._view_off_y) / self._view_scale
+        if 0 <= x < theme.W and 0 <= y < theme.H:
+            return (int(x), int(y))
+        return None
+
+    def _present(self) -> None:
+        current_surface = pygame.display.get_surface()
+        if current_surface is not None:
+            self.window = current_surface
+        win_w, win_h = self.window.get_size()
+        if win_w < theme.MIN_W or win_h < theme.MIN_H:
+            win_w = max(theme.MIN_W, win_w)
+            win_h = max(theme.MIN_H, win_h)
+            try:
+                self.window = pygame.display.set_mode((win_w, win_h), pygame.RESIZABLE)
+            except pygame.error:
+                pass
+        scale = min(win_w / theme.W, win_h / theme.H)
+        self._view_scale = scale
+        draw_w = max(1, int(theme.W * scale))
+        draw_h = max(1, int(theme.H * scale))
+        self._view_off_x = (win_w - draw_w) // 2
+        self._view_off_y = (win_h - draw_h) // 2
+        self.window.fill((3, 10, 9))
+        if draw_w == theme.W and draw_h == theme.H:
+            self.window.blit(self.screen, (self._view_off_x, self._view_off_y))
+        else:
+            self.window.blit(pygame.transform.smoothscale(self.screen, (draw_w, draw_h)), (self._view_off_x, self._view_off_y))
 
     # ------------------------------------------------------------------ 控件注册/绘制
-    def add_button(self, key: str, rect, label: str, style: str = "primary", enabled: bool = True, font_size: int = 28) -> None:
+    def add_button(
+        self,
+        key: str,
+        rect,
+        label: str,
+        style: str = "primary",
+        enabled: bool = True,
+        font_size: int = 28,
+        icon: Optional[str] = None,
+        title: bool = False,
+    ) -> None:
         rect = pygame.Rect(rect)
-        hovered = rect.collidepoint(pygame.mouse.get_pos())
-        draw_button(self.screen, self.fonts, rect, label, style, enabled, hovered, font_size)
+        hovered = bool(self.mouse_logical is not None and rect.collidepoint(self.mouse_logical))
+        draw_button(self.screen, self.fonts, rect, label, style, enabled, hovered, font_size, icon=icon, title=title)
         self.buttons[key] = (rect, enabled)
         self.button_order.append(key)
 
@@ -111,12 +186,23 @@ class GameApp:
         self.flash_msg = message
         self.flash_until = time.time() + duration
 
+    def _spawn_ripple(self, pos) -> None:
+        if not self.timeline.muted:
+            self._ripples.append((time.monotonic(), pos))
+
     # ------------------------------------------------------------------ 事件
     def handle_event(self, event: pygame.event.Event) -> None:
         if event.type == pygame.QUIT:
             self.running = False
+        elif event.type == pygame.VIDEORESIZE:
+            width = max(theme.MIN_W, int(event.w))
+            height = max(theme.MIN_H, int(event.h))
+            self.window = pygame.display.set_mode((width, height), pygame.RESIZABLE)
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-            self.handle_click(event.pos)
+            pos = self.to_logical(event.pos)
+            if pos is not None:
+                self.mouse_logical = pos
+                self.handle_click(pos)
         elif event.type == pygame.KEYDOWN:
             self.handle_key(event)
 
@@ -135,6 +221,7 @@ class GameApp:
             rect, enabled = button
             if rect.collidepoint(pos):
                 if enabled:
+                    self._spawn_ripple(pos)
                     self.on_button(key)
                 return
 
@@ -247,6 +334,7 @@ class GameApp:
         self.error = ""
         self.focus_key = None
         self.ai_timer = self.ai_interval
+        self.particles.clear()
         self.screen_name = SCREEN_GAME
 
     def start_offline_round(self) -> None:
@@ -255,6 +343,8 @@ class GameApp:
         self.selected = []
         self.ai_timer = self.ai_interval
         self.flash_msg = ""
+        self.particles.clear()
+        self.timeline.trigger("deal")
 
     # ------------------------------------------------------------------ 联机流程
     def start_hosting(self) -> None:
@@ -280,12 +370,14 @@ class GameApp:
         self.seat = 0
         self.game = Game.from_dict(server.snapshot())
         self.room = server.room_info()
+        self._last_room_code = server.room_code
         self.host_ip = local_ip()
         self.selected = []
         self.admin_mode = False
         self.show_admin_login = False
         self.show_card_pick = False
         self.ai_timer = self.ai_interval
+        self.particles.clear()
         self.screen_name = SCREEN_ROOM
 
     def open_join(self) -> None:
@@ -312,7 +404,7 @@ class GameApp:
         client = GameClient(self._client_message)
         try:
             client.connect(ip, int(port_text), room_code, name, timeout=4.0)
-        except Exception as exc:  # 连接失败的提示直接展示
+        except Exception as exc:
             self.error = str(exc) or "连接失败"
             return
         self.client = client
@@ -320,10 +412,12 @@ class GameApp:
         self.seat = client.seat if client.seat is not None else 1
         self.game = Game()
         self.room = {"room": room_code, "seats": []}
+        self._last_room_code = room_code
         self.selected = []
         self.admin_mode = False
         self.error = ""
         self.focus_key = None
+        self.particles.clear()
         self.screen_name = SCREEN_ROOM
 
     def start_online_round(self) -> None:
@@ -344,6 +438,7 @@ class GameApp:
         self.selected = []
         self.error = ""
         self.focus_key = None
+        self.particles.clear()
         self.screen_name = SCREEN_MENU
 
     def leave_game(self) -> None:
@@ -409,6 +504,8 @@ class GameApp:
                     self.selected = []
             else:
                 ok = self.server.submit_action(0, "pass")
+                if ok:
+                    self.selected = []
             if not ok:
                 self.flash("操作未被接受，请稍候再试")
             self.ai_timer = self.ai_interval
@@ -465,6 +562,7 @@ class GameApp:
         cards = ai.choose_play(game, seat)
         if cards:
             self.selected = list(cards)
+            self.timeline.trigger("hint")
         else:
             self.flash("没有能压过的牌，建议不出")
 
@@ -505,6 +603,7 @@ class GameApp:
     def open_card_pick(self) -> None:
         self.show_card_pick = True
         self.focus_key = None
+        self.timeline.trigger("picker")
 
     def confirm_card_pick(self) -> None:
         self.show_card_pick = False
@@ -516,8 +615,13 @@ class GameApp:
     # ------------------------------------------------------------------ 每帧更新
     def update(self, dt: float) -> None:
         self.drain_network()
+        self._sync_animations()
         if self.flash_msg and time.time() > self.flash_until:
             self.flash_msg = ""
+        self.particles.update(dt)
+        if self.screen_name == SCREEN_GAME:
+            self.game_view.update(dt)
+
         if self.screen_name != SCREEN_GAME:
             return
 
@@ -552,6 +656,54 @@ class GameApp:
             else:
                 self.ai_timer = self.ai_interval
 
+    def _visual_key(self):
+        game = self.game
+        return (
+            game.phase,
+            tuple(game.last_play),
+            game.last_play_player,
+            game.multiplier,
+            game.winner,
+            tuple(player.passed for player in game.players),
+            tuple(len(player.hand) for player in game.players),
+        )
+
+    def _sync_animations(self) -> None:
+        if self.screen_name != self._prev_screen:
+            self.timeline.trigger("screen")
+            if self.screen_name == SCREEN_ROOM:
+                self.timeline.trigger("room_code")
+            self._prev_screen = self.screen_name
+        current = self._visual_key()
+        previous = self._prev_visual
+        self._prev_visual = current
+        if previous is None:
+            return
+
+        phase, last_play, _last_seat, multiplier, _winner, passed, _counts = current
+        prev_phase, prev_last, _prev_seat, prev_multiplier, _prev_winner, _prev_passed, _prev_counts = previous
+
+        if phase is Phase.BIDDING and prev_phase is not Phase.BIDDING:
+            self.timeline.trigger("deal")
+        if phase is Phase.PLAYING and last_play and last_play != prev_last:
+            self.timeline.trigger("play")
+        if phase is Phase.PLAYING and multiplier > prev_multiplier:
+            self.timeline.trigger("bomb")
+            self.particles.burst(
+                theme.W // 2,
+                360,
+                count=26,
+                colors=(theme.GOLD, theme.GOLD_BRIGHT, theme.CARD_RED, theme.SUCCESS),
+                speed=(90, 300),
+                gravity=540,
+                life=(0.5, 1.0),
+            )
+        if phase is Phase.FINISHED and prev_phase is not Phase.FINISHED:
+            self.timeline.trigger("result")
+            self.particles.confetti(theme.W, 70)
+        if any(passed) and not any(_prev_passed):
+            self.timeline.trigger("pass")
+
     def drain_network(self) -> None:
         while True:
             try:
@@ -569,6 +721,10 @@ class GameApp:
                 self._prune_selection()
             elif kind == "room" and self.mode in ("host", "client"):
                 self.room = payload
+                code = payload.get("room") if isinstance(payload, dict) else None
+                if code and code != self._last_room_code:
+                    self._last_room_code = code
+                    self.timeline.trigger("room_code")
             elif kind == "error":
                 self.flash(str(payload))
             elif kind == "closed" and self.mode == "client" and self.screen_name != SCREEN_MENU:
@@ -585,6 +741,11 @@ class GameApp:
         self.buttons = {}
         self.button_order = []
         self.input_rects = {}
+        try:
+            self.mouse_logical = self.to_logical(pygame.mouse.get_pos())
+        except pygame.error:
+            self.mouse_logical = None
+
         if self.screen_name == SCREEN_MENU:
             menus.draw_menu(self)
         elif self.screen_name == SCREEN_JOIN:
@@ -598,17 +759,81 @@ class GameApp:
         elif self.show_card_pick:
             admin_view.draw_picker(self)
         self._draw_flash()
+        self._draw_particles()
+        self._draw_ripples()
+        self._draw_screen_fade()
+        self._update_cursor()
+        self._present()
 
     def _draw_flash(self) -> None:
         if not self.flash_msg or time.time() > self.flash_until:
             return
-        image = self.fonts.get(24).render(self.flash_msg, True, (255, 255, 255))
-        rect = image.get_rect(center=(theme.W // 2, 560))
-        background = rect.inflate(44, 22)
-        overlay = pygame.Surface((background.width, background.height), pygame.SRCALPHA)
-        overlay.fill((0, 0, 0, 175))
-        self.screen.blit(overlay, background.topleft)
-        self.screen.blit(image, rect)
+        height = 46
+        width = self.fonts.get(22).size(self.flash_msg)[0] + 56
+        rect = pygame.Rect(0, 0, width, height)
+        rect.center = (theme.W // 2, 560)
+        layer = pygame.Surface((width, height), pygame.SRCALPHA)
+        pygame.draw.rect(layer, (8, 22, 20, 228), layer.get_rect(), border_radius=23)
+        pygame.draw.rect(layer, (232, 194, 106, 90), layer.get_rect(), 1, border_radius=23)
+        self.screen.blit(layer, rect.topleft)
+        self.fonts.draw(self.screen, self.flash_msg, 22, (255, 236, 200), center=rect.center)
+
+    def _draw_particles(self) -> None:
+        if self.particles.items:
+            self.particles.draw(self.screen)
+
+    def _draw_ripples(self) -> None:
+        if not self._ripples:
+            return
+        now = time.monotonic()
+        kept = []
+        for start, (cx, cy) in self._ripples:
+            p = (now - start) / 0.32
+            if p >= 1.0:
+                continue
+            kept.append((start, (cx, cy)))
+            if self.timeline.muted:
+                continue
+            radius = int(8 + 28 * p)
+            layer = pygame.Surface((radius * 2 + 6, radius * 2 + 6), pygame.SRCALPHA)
+            pygame.draw.circle(layer, (248, 222, 150, int(160 * (1 - p))), (radius + 3, radius + 3), radius, 2)
+            self.screen.blit(layer, layer.get_rect(center=(cx, cy)))
+        self._ripples = kept
+
+    def _draw_screen_fade(self) -> None:
+        p = self.timeline.progress("screen", 0.22)
+        if p >= 1.0:
+            return
+        overlay = pygame.Surface((theme.W, theme.H), pygame.SRCALPHA)
+        overlay.fill((2, 8, 7, int(140 * (1 - anim.ease_out_cubic(p)))))
+        self.screen.blit(overlay, (0, 0))
+
+    def _update_cursor(self) -> None:
+        hand = False
+        if self.mouse_logical is not None:
+            if self.show_admin_login:
+                hand = any(
+                    rect.collidepoint(self.mouse_logical)
+                    for rect in (admin_view.LOGIN_OK_RECT, admin_view.LOGIN_CANCEL_RECT)
+                )
+            elif self.show_card_pick:
+                hand = (
+                    admin_view.PICK_OK_RECT.collidepoint(self.mouse_logical)
+                    or admin_view.PICK_CANCEL_RECT.collidepoint(self.mouse_logical)
+                    or any(rect.collidepoint(self.mouse_logical) for _card, rect in admin_view.picker_layout())
+                )
+            else:
+                hand = any(rect.collidepoint(self.mouse_logical) and enabled for rect, enabled in self.buttons.values())
+                if not hand:
+                    hand = any(rect.collidepoint(self.mouse_logical) for rect in self.input_rects.values())
+                if not hand and self.screen_name == SCREEN_GAME:
+                    hand = self.game_view._hover_card is not None
+        if hand != self._cursor_hand:
+            self._cursor_hand = hand
+            try:
+                pygame.mouse.set_cursor(pygame.SYSTEM_CURSOR_HAND if hand else pygame.SYSTEM_CURSOR_ARROW)
+            except pygame.error:
+                pass
 
     # ------------------------------------------------------------------ 主循环
     def run(self) -> None:

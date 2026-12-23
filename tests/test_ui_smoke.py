@@ -8,6 +8,7 @@ import pygame
 
 from doudizhu import ai
 from doudizhu.game import Phase
+from doudizhu.ui import theme
 from doudizhu.ui.app import GameApp
 
 
@@ -91,6 +92,37 @@ class UISmokeTests(unittest.TestCase):
         finally:
             del os.environ["DOUDIZHU_ADMIN_USER"]
             del os.environ["DOUDIZHU_ADMIN_PASSWORD"]
+
+    def test_04_window_scaling_and_mouse_mapping(self):
+        app = self.app
+        app.screen_name = "menu"
+        app.error = ""
+        app.window = pygame.display.set_mode((theme.W, theme.H), pygame.RESIZABLE)
+        app.draw()
+        self.assertEqual(app.to_logical((0, 0)), (0, 0))
+        self.assertEqual(app.to_logical((640, 400)), (640, 400))
+
+        # 缩放到 1024×640（0.8 倍）
+        app.window = pygame.display.set_mode((1024, 640), pygame.RESIZABLE)
+        app.draw()
+        self.assertEqual(app.to_logical((512, 320)), (640, 400))
+        self.assertEqual(app.to_logical((0, 0)), (0, 0))
+        self.assertIsNone(app.to_logical((-5, 10)))
+        self.assertEqual(app.to_logical((512, 321)), (640, 401))
+
+        # 16:10 以外的窗口：左右留黑边，黑边区域点击无效
+        app.window = pygame.display.set_mode((1280, 700), pygame.RESIZABLE)
+        app.draw()
+        self.assertIsNone(app.to_logical((20, 100)))
+        self.assertEqual(app.to_logical((80 + 560, 350)), (640, 400))
+
+        # 过小的 VIDEORESIZE 会被夹到最小尺寸
+        app.handle_event(pygame.event.Event(pygame.VIDEORESIZE, {"w": 500, "h": 400, "size": (500, 400)}))
+        self.assertEqual(app.window.get_size(), (theme.MIN_W, theme.MIN_H))
+
+        app.window = pygame.display.set_mode((theme.W, theme.H), pygame.RESIZABLE)
+        app.draw()
+        self.assertEqual(app.to_logical((640, 400)), (640, 400))
 
 
 if __name__ == "__main__":

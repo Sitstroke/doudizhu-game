@@ -131,18 +131,21 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(self.server.snapshot()["phase"], "FINISHED", f"steps={steps}")
         self.assertIn(self.server.snapshot()["winner"], ("landlord", "farmer"))
 
-        # 两个客户端最终也收到了结束状态
+        # 两个客户端最终也收到了结束状态（网络广播比房主回调稍晚，稍等片刻）
         for queue_ in (q1, q2):
             final_state = None
-            while True:
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
                 try:
-                    message = queue_.get_nowait()
+                    message = queue_.get(timeout=0.05)
                 except queue.Empty:
-                    break
+                    continue
                 if message.get("type") == "state":
                     final_state = message["state"]
+                    if final_state.get("phase") == "FINISHED":
+                        break
             self.assertIsNotNone(final_state)
-            self.assertEqual(final_state["phase"], "FINISHED")
+            self.assertEqual(final_state.get("phase"), "FINISHED")
 
     def test_disconnect_and_ai_takeover(self):
         c1, _ = self.connect_client("掉线玩家")
