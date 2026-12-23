@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# 测试与本地产物
+.pytest_cache/
+.coverage
+.qa/
+
+# 打包
+dist/
+build/
+*.spec
+release/
+releases/

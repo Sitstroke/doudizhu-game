@@ -1,9 +1,9 @@
-from ui import GameUI
+"""斗地主游戏入口：python main.py"""
+from doudizhu.ui.app import GameApp
 
 
-def main():
-    game_ui = GameUI()
-    game_ui.run()
+def main() -> None:
+    GameApp().run()
 
 
 if __name__ == "__main__":
